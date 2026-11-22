@@ -286,6 +286,70 @@ static int rwnx_plat_bin_fw_upload(struct rwnx_plat *rwnx_plat, u8* fw_addr,
 #define MD5(x) x[0],x[1],x[2],x[3],x[4],x[5],x[6],x[7],x[8],x[9],x[10],x[11],x[12],x[13],x[14],x[15]
 #define MD5PINRT "file md5:%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\r\n"
 
+#ifndef CONFIG_USE_FW_REQUEST
+/**
+ * rwnx_load_firmware_request() - Load a file below /lib/firmware with request_firmware()
+ *
+ * Opening the absolute path with filp_open() fails with ENOENT when the caller
+ * is a kernel thread (e.g. a USB hotplug probe), as such threads do not
+ * necessarily see the same root filesystem as user processes.
+ * request_firmware() resolves the path correctly in every context.
+ *
+ * Returns the file size and sets @fw_buf (vmalloc'ed), or -1 if the path is not
+ * below a standard firmware directory or the file could not be loaded; the
+ * caller then falls back to filp_open().
+ */
+static int rwnx_load_firmware_request(u32 **fw_buf, const char *path, struct device *device)
+{
+    const struct firmware *fw = NULL;
+    const char *rel = NULL;
+    void *buffer;
+    MD5_CTX md5;
+    unsigned char decrypt[16];
+    int size, ret;
+
+    if (!device)
+        return -1;
+
+    if (!strncmp(path, "/lib/firmware/", 14))
+        rel = path + 14;
+    else if (!strncmp(path, "/usr/lib/firmware/", 18))
+        rel = path + 18;
+    if (!rel)
+        return -1;
+
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 17, 0)
+    ret = request_firmware_direct(&fw, rel, device);
+#else
+    ret = request_firmware(&fw, rel, device);
+#endif
+    if (ret < 0)
+        return -1;
+
+    size = fw->size;
+    if (size <= 0) {
+        release_firmware(fw);
+        return -1;
+    }
+
+    buffer = vmalloc(size);
+    if (!buffer) {
+        release_firmware(fw);
+        return -1;
+    }
+    memcpy(buffer, fw->data, size);
+    release_firmware(fw);
+
+    MD5Init(&md5);
+    MD5Update(&md5, (unsigned char *)buffer, size);
+    MD5Final(&md5, decrypt);
+    AICWFDBG(LOGINFO, MD5PINRT, MD5(decrypt));
+
+    *fw_buf = (u32 *)buffer;
+    return size;
+}
+#endif /* !CONFIG_USE_FW_REQUEST */
+
 static int rwnx_load_firmware(u32 **fw_buf, const char *name, struct device *device)
 {
 
@@ -359,6 +423,13 @@ static int rwnx_load_firmware(u32 **fw_buf, const char *name, struct device *dev
     }
 
     AICWFDBG(LOGINFO, "%s :firmware path = %s  \n", __func__, path);
+
+    /* Prefer the kernel firmware loader for files in /lib/firmware */
+    len = rwnx_load_firmware_request(fw_buf, path, device);
+    if (len > 0) {
+        __putname(path);
+        return len;
+    }
 
     /* open the firmware file */
     fp = filp_open(path, O_RDONLY, 0);
@@ -461,7 +532,7 @@ int rwnx_request_firmware_common(struct rwnx_hw *rwnx_hw, u32** buffer, const ch
 
     AICWFDBG(LOGINFO, "### Load file %s\n", filename);
 
-    size = rwnx_load_firmware(buffer, filename, NULL);
+    size = rwnx_load_firmware(buffer, filename, rwnx_hw ? rwnx_hw->dev : NULL);
 
     return size;
 }
